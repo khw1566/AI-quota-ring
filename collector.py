@@ -14,17 +14,17 @@ import json
 import os
 import re
 import ssl
-import subprocess
 import time
 import urllib.error
 import urllib.request
+
+import claude_desktop
 
 HOME = os.path.expanduser("~")
 APPDATA = os.environ.get("APPDATA", os.path.join(HOME, "AppData", "Roaming"))
 CACHE_DIR = os.path.join(HOME, ".ai-token-widget")
 CACHE_FILE = os.path.join(CACHE_DIR, "cache.json")
 TIMEOUT = 10
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 # ---------------------------------------------------------------- helpers
@@ -122,7 +122,7 @@ def _claude_refresh(path):
     return oauth
 
 
-CLAUDE_LOGIN_HINT = "Claude 로그인 토큰 없음 · 터미널에서 claude 실행 후 /login"
+CLAUDE_LOGIN_HINT = "Claude 로그인 정보 없음 · Claude Desktop에서 로그인하거나 Claude Code에서 /login 하세요"
 
 
 def _expiry(ms_or_s):
@@ -141,32 +141,64 @@ def _claude_usage(token):
     })
 
 
-def fetch_claude():
-    """~/.claude/.credentials.json 의 OAuth 토큰으로 /api/oauth/usage 조회 (만료·401 시 갱신 후 재시도).
+def _fetch_claude_api():
+    """Use Claude Code credentials, falling back to the read-only desktop cache.
 
-    최근 Claude 업데이트 후 로그아웃·재설치 등으로 이 파일의 토큰이 빈 값으로 남는 경우가 있다.
-    그때는 네트워크 요청 없이 바로 재로그인 안내를 낸다(빈 토큰으로 갱신하면 400 만 돌아온다).
+    최근 Claude 업데이트 후 로그아웃·재설치 등으로 credentials 파일의 토큰이 빈 값으로 남는 경우가 있다.
+    그때는 갱신을 시도하지 않고(빈 토큰으로 갱신하면 400 만 돌아온다) 데스크톱 캐시로 넘어간다.
     """
-    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
-    path = os.path.join(cfg_dir, ".credentials.json")
+    config_dir = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"))
+    path = os.path.join(config_dir, ".credentials.json")
+    candidates, cli_error = [], None
     try:
         with open(path, encoding="utf-8") as f:
-            oauth = json.load(f).get("claudeAiOauth") or {}
-    except FileNotFoundError:
-        raise PermissionError(CLAUDE_LOGIN_HINT) from None
-    plan = (oauth.get("subscriptionType") or "").capitalize() or None
-    access, refresh = oauth.get("accessToken"), oauth.get("refreshToken")
-    if not access and not refresh:
-        raise PermissionError(CLAUDE_LOGIN_HINT)
-    exp = _expiry(oauth.get("expiresAt"))
-    if refresh and (not access or (exp is not None and exp < time.time() + 60)):
-        oauth = _claude_refresh(path)
+            oauth = json.load(f).get("claudeAiOauth")
+        if isinstance(oauth, dict) and (oauth.get("accessToken") or oauth.get("refreshToken")):
+            exp = _expiry(oauth.get("expiresAt"))
+            if oauth.get("refreshToken") and (not oauth.get("accessToken") or (exp is not None and exp < time.time() + 60)):
+                oauth = _claude_refresh(path)
+            candidates.append((oauth, None))
+    except (OSError, ValueError, KeyError) as e:
+        cli_error = e
+    desktop_error = None
     try:
-        data = _claude_usage(oauth["accessToken"])
-    except urllib.error.HTTPError as e:
-        if e.code != 401 or not oauth.get("refreshToken"):
-            raise
-        data = _claude_usage(_claude_refresh(path)["accessToken"])   # 만료 시각이 틀린 경우
+        candidates.extend((o, "Claude Desktop 로그인 기준") for o in claude_desktop.read_oauth(HOME))
+    except (OSError, ValueError) as e:
+        desktop_error = e
+    if not candidates:
+        if desktop_error:
+            raise desktop_error
+        if isinstance(cli_error, PermissionError):   # 토큰 갱신 실패
+            raise cli_error
+        if cli_error and not isinstance(cli_error, FileNotFoundError):
+            raise PermissionError("Claude Code 로그인 정보를 읽지 못했습니다 · 다시 로그인하세요") from cli_error
+        raise PermissionError(CLAUDE_LOGIN_HINT)
+    seen = set()
+    last_error = None
+    for oauth, note in candidates:
+        token = oauth["accessToken"]
+        if token in seen:
+            continue
+        seen.add(token)
+        try:
+            data = _claude_usage(token)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                raise PermissionError("Claude 사용량 조회 요청 제한(429) · 잠시 후 새로고침하세요") from e
+            if e.code not in (401, 403):
+                raise
+            last_error = e
+        if note is None and last_error.code == 401 and oauth.get("refreshToken"):
+            try:   # 만료 시각이 틀린 경우: 한 번 갱신 후 재시도
+                oauth = _claude_refresh(path)
+                data = _claude_usage(oauth["accessToken"])
+                break
+            except OSError as e:
+                last_error = e
+    else:
+        raise PermissionError("Claude 로그인 만료 또는 사용량 조회 권한 없음 · Claude 앱에서 다시 로그인하세요") from last_error
+    plan = _claude_plan(token) or (oauth.get("subscriptionType") or "").capitalize() or None
     windows = []
     for key, label in (("five_hour", "5시간"), ("seven_day", "주간")):
         w = data.get(key)
@@ -178,7 +210,43 @@ def fetch_claude():
         w = data.get(key)
         if w and w.get("utilization") is not None:
             windows.append(_window(label, 100 - w["utilization"], _iso_to_epoch(w.get("resets_at"))))
-    return _result("Claude Code", windows, plan)
+    return _result("Claude Code", windows, plan, note=note)
+
+
+_claude_plan_cache = {}
+
+
+def _claude_plan(token):
+    """프로필 API 의 요금제(예: Max 5x). 토큰 캐시의 subscriptionType 은 오래된 값이 남아 있을 수 있다."""
+    hit = _claude_plan_cache.get("v")
+    if hit and time.time() - hit[0] < 6 * 3600:
+        return hit[1]
+    try:
+        p = _http_json("https://api.anthropic.com/api/oauth/profile", {
+            "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "ai-token-widget"})
+    except Exception:
+        return hit[1] if hit else None
+    org = p.get("organization") or {}
+    tier = org.get("rate_limit_tier") or ""
+    kind = (org.get("organization_type") or "").replace("claude_", "").capitalize() or None
+    m = re.search(r"_(\d+x)$", tier)
+    plan = f"{kind} {m.group(1)}" if kind and m else kind
+    _claude_plan_cache["v"] = (time.time(), plan)
+    return plan
+
+
+def fetch_claude():
+    try:
+        return _fetch_claude_api()
+    except Exception as e:
+        hist = claude_desktop.read_history(HOME)
+        if not hist or time.time() - hist[0] > 12 * 3600:
+            raise
+        t, fh, sd = hist
+        res = _result("Claude Code", [_window("5시간", 100 - (fh or 0)), _window("주간", 100 - (sd or 0))],
+                      note=f"Desktop 기록 기준 ({time.strftime('%H:%M', time.localtime(t))}) · {e}")
+        res["fetched_at"] = t
+        return res
 
 
 # ---------------------------------------------------------------- Codex
@@ -298,36 +366,141 @@ def _group_models(models, fetched_at):
     return rows
 
 
-AG_EXE = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Antigravity IDE", "Antigravity IDE.exe")
-# Antigravity 가 꺼져 있으면 쿼터를 쓸 수 없으므로 마지막 실측값이 그대로 유효하다(리셋 시각이 지나면 100%).
-# 그래서 무거운 IDE 백그라운드 실행은 실측값이 오래됐을 때(주로 PC 시작 직후)나 수동 요청 때만 한다.
-AG_BG_INTERVAL = 6 * 3600
-AG_BG_TIMEOUT = 90
+LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.join(HOME, "AppData", "Local"))
+AG_NAMES = ("Antigravity IDE", "Antigravity")
+CLOUDCODE = "https://cloudcode-pa.googleapis.com/v1internal:"
+_ag = {}   # 메모리에만 두는 access token · 만료 · 프로젝트 · 요금제 (파일에 저장하지 않음)
 
 
-def fetch_antigravity(force_background=False):
+def _ag_state_path():
+    paths = [os.path.join(APPDATA, d, "User", "globalStorage", "state.vscdb") for d in AG_NAMES]
+    paths = [p for p in paths if os.path.exists(p)]
+    if not paths:
+        raise FileNotFoundError("Antigravity 데이터 없음 · Antigravity 에 한 번 로그인하세요")
+    return max(paths, key=os.path.getmtime)
+
+
+def _ag_state_value(key):
+    import base64, sqlite3
+    con = sqlite3.connect(f"file:{_ag_state_path()}?mode=ro", uri=True)
+    try:
+        row = con.execute("SELECT value FROM ItemTable WHERE key=?", (key,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        raise FileNotFoundError(f"Antigravity 상태 없음 ({key.rsplit('.', 1)[-1]})")
+    return base64.b64decode(row[0])
+
+
+def _ag_stored_token():
+    """Antigravity 가 저장한 Google OAuth 토큰 (access, refresh, 만료 epoch)."""
+    import base64
+    for _, entry in _pb(_ag_state_value("antigravityUnifiedStateSync.oauthToken")):
+        e = _pb(entry)
+        if _pb_get(e, 1) != b"oauthTokenInfoSentinelKey":
+            continue
+        f = _pb(base64.b64decode(_pb_get(_pb(_pb_get(e, 2)), 1)))
+        exp = _pb_get(f, 4)
+        return (_pb_get(f, 1, b"").decode(), _pb_get(f, 3, b"").decode(),
+                _pb_get(_pb(exp), 1, 0) if exp else 0)
+    raise PermissionError("Antigravity 로그인 정보 없음 · Antigravity 에서 로그인하세요")
+
+
+def _ag_client():
+    """설치된 Antigravity 앱 코드에서 OAuth 클라이언트 정보를 읽는다 (저장소에 비밀값을 넣지 않기 위해)."""
+    if "client" in _ag:
+        return _ag["client"]
+    pat = re.compile(r'oauthClient\.js"\(\)\{"use strict";\w+="([^"]+\.apps\.googleusercontent\.com)",\w+="([^"]+)"')
+    for d in AG_NAMES:
+        js = os.path.join(LOCALAPPDATA, "Programs", d, "resources", "app", "out", "main.js")
+        try:
+            with open(js, encoding="utf-8", errors="ignore") as f:
+                m = pat.search(f.read())
+        except OSError:
+            continue
+        if m:
+            _ag["client"] = m.groups()
+            return _ag["client"]
+    raise FileNotFoundError("Antigravity 앱 설치 정보를 찾지 못함")
+
+
+def _ag_access(force=False):
+    now = time.time()
+    if not force and _ag.get("access") and _ag.get("exp", 0) > now + 60:
+        return _ag["access"]
+    access, refresh, exp = _ag_stored_token()
+    if not force and access and exp > now + 60:          # Antigravity 가 막 갱신한 토큰
+        _ag.update(access=access, exp=exp)
+        return access
+    if not refresh:
+        raise PermissionError("Antigravity 로그인 만료 · Antigravity 에서 다시 로그인하세요")
+    import urllib.parse
+    cid, secret = _ag_client()
+    tok = _http_json("https://oauth2.googleapis.com/token",
+                     {"Content-Type": "application/x-www-form-urlencoded"},
+                     urllib.parse.urlencode({"client_id": cid, "client_secret": secret, "refresh_token": refresh,
+                                             "grant_type": "refresh_token"}).encode())
+    _ag.update(access=tok["access_token"], exp=now + tok.get("expires_in", 3600))
+    return _ag["access"]
+
+
+def _ag_post(method, body):
+    for attempt in (0, 1):
+        headers = {"Authorization": "Bearer " + _ag_access(force=attempt == 1),
+                   "Content-Type": "application/json", "User-Agent": "antigravity"}
+        try:
+            return _http_json(CLOUDCODE + method, headers, json.dumps(body).encode())
+        except urllib.error.HTTPError as e:
+            if e.code != 401 or attempt:
+                raise
+
+
+def _ag_group_name(display):
+    if "Gemini" in display:
+        return "Gemini"
+    if "Claude" in display or "GPT" in display:
+        return "Claude·GPT"
+    return display.replace(" models", "").replace(" Models", "")
+
+
+def _antigravity_api():
+    """Google Cloud Code 의 쿼터 요약(Antigravity 설정 화면과 같은 값)을 직접 조회한다.
+    Antigravity 가 꺼져 있어도 1초 안팎이면 끝난다."""
+    if "project" not in _ag:
+        la = _ag_post("loadCodeAssist", {"metadata": {"ideType": "ANTIGRAVITY"}})
+        _ag["project"] = la.get("cloudaicompanionProject") or ""
+        _ag["plan"] = (la.get("paidTier") or {}).get("name") or (la.get("currentTier") or {}).get("name")
+    data = _ag_post("retrieveUserQuotaSummary", {"project": _ag["project"]})
+    rows = []
+    for g in data.get("groups") or []:
+        name = _ag_group_name(g.get("displayName") or "?")
+        for b in g.get("buckets") or []:
+            period = "5시간" if b.get("window") == "5h" else "주간"
+            w = _window(f"{period} · {name}", (b.get("remainingFraction") or 0) * 100, _iso_to_epoch(b.get("resetTime")))
+            w["period"] = period
+            rows.append(w)
+    if not rows:
+        raise RuntimeError("쿼터 정보 없음")
+    rows.sort(key=lambda w: (w["period"] != "5시간", w["label"]))
+    return rows, _ag.get("plan")
+
+
+def fetch_antigravity():
+    """1) Cloud Code API 직접 조회 → 2) 실행 중인 언어 서버 → 3) 앱이 저장한 마지막 값."""
+    try:
+        rows, plan = _antigravity_api()
+        return _result("Antigravity", rows, plan)
+    except Exception as api_err:
+        err = api_err
     try:
         models, plan = _antigravity_live()
-        note = None
+        return _result("Antigravity", _group_models(models, time.time()), plan, note="언어 서버 기준")
     except Exception:
-        prev = load_cache().get("Antigravity") or {}
-        fresh = prev.get("live") and time.time() - (prev.get("fetched_at") or 0) < AG_BG_INTERVAL
-        if fresh and not force_background:
-            seen = time.strftime("%H:%M", time.localtime(prev["fetched_at"]))
-            rows = _group_models(prev["models"], prev["fetched_at"]) if prev.get("models") else prev["windows"]
-            return dict(prev, windows=rows, note=f"Antigravity 꺼짐 · {seen} 실측값 (사용 안 하면 그대로)")
-        try:
-            models, plan = _antigravity_background()
-            note = "백그라운드 실행으로 조회"
-        except Exception as e:
-            models, plan, mtime = _antigravity_cached()
-            res = _result("Antigravity", _group_models(models, mtime), plan,
-                          note=f"앱이 마지막으로 저장한 값 ({e})")
-            res["fetched_at"] = mtime
-            return res
-    res = _result("Antigravity", _group_models(models, time.time()), plan, note=note)
-    res["live"] = True
-    res["models"] = models   # 꺼진 동안 5시간/주간 구분과 리셋 처리를 다시 계산하기 위해 보관
+        pass
+    models, plan, mtime = _antigravity_cached()
+    res = _result("Antigravity", _group_models(models, mtime), plan,
+                  note=f"앱이 마지막으로 저장한 값 · 직접 조회 실패 ({err})")
+    res["fetched_at"] = mtime
     return res
 
 
@@ -423,30 +596,6 @@ def _ls_endpoints(pids):
             if m and ports:   # 포트가 아직 안 열렸으면 캐시하지 않고 다음에 다시 본다
                 _ls_info[pid] = (m.group(1), ports)
     return [_ls_info[p] for p in pids if p in _ls_info]
-
-
-def _antigravity_background():
-    """Antigravity IDE 를 최소화 상태로 잠깐 띄워 쿼터를 조회한 뒤 종료한다."""
-    if not os.path.exists(AG_EXE):
-        raise FileNotFoundError("Antigravity IDE 설치 경로 없음")
-    if _pids("Antigravity IDE"):
-        raise RuntimeError("Antigravity IDE 실행 중이지만 응답 없음")  # 사용자가 켠 창은 건드리지 않는다
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 7  # SW_SHOWMINNOACTIVE: 최소화 + 포커스 뺏지 않음
-    proc = subprocess.Popen([AG_EXE], startupinfo=si)
-    try:
-        deadline = time.time() + AG_BG_TIMEOUT
-        while time.time() < deadline:
-            time.sleep(4)
-            try:
-                return _antigravity_live()
-            except Exception:
-                pass
-        raise TimeoutError("백그라운드 조회 시간 초과")
-    finally:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
-                       creationflags=NO_WINDOW)
 
 
 def _antigravity_live():
@@ -585,15 +734,13 @@ def collect_one(name, fn, cache):
         return res
 
 
-def collect_all(only=None, force_antigravity=False):
+def collect_all(only=None):
     cache = load_cache()
     out = {}
     for name, fn in SOURCES:
         if only and name not in only:
             out[name] = cache.get(name)
             continue
-        if name == "Antigravity" and force_antigravity:
-            fn = lambda: fetch_antigravity(force_background=True)
         out[name] = collect_one(name, fn, cache)
     save_cache(cache)
     return [out[n] for n, _ in SOURCES]
