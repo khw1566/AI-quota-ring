@@ -4,29 +4,42 @@
 우클릭 → 표시 항목 에서 Antigravity · Claude Code · Codex · CPU · RAM · GPU 를 각각 켜고 끌 수 있다.
 마우스를 0.7초 올려두면 상세 패널, 클릭하면 패널 고정, 드래그로 좌우 이동, 우클릭으로 메뉴.
 바는 작업표시줄이 소유한 창으로 띄워서, 작업표시줄을 클릭해도 가려지거나 깜박이지 않는다.
+
+- 배경 투명: 작업표시줄 색을 투명색(color key)으로 지정해 배경 상자 없이 원·글자만 보인다
+- 전체화면 자동 숨김: 게임·영상 등 전체화면 앱이 바와 같은 모니터 앞에 있으면 숨긴다
+- 뱃지 모드: 작은 원 하나(도구별 동심원)로 축소, 마우스를 올리면 같은 상세 패널
+- 5시간 자동 리셋: Claude Code · Codex 의 5시간 창이 쉬고 있으면 "." 를 보내 창을 미리 돌린다 (pinger.py)
 """
 import ctypes
 import ctypes.wintypes
 import collections
 import json
 import os
+import queue
 import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
 
 import collector
+import pinger
 import sysmon
+from tray_icon import TrayIcon
+
+ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 CONFIG_FILE = os.path.join(collector.CACHE_DIR, "widget.json")
 REFRESH_SEC = 120
 TICK_MS = 20 * 1000
 PANEL_W = 400          # 상세 패널 폭 (96dpi 기준)
-CELL_W = 70            # 작업표시줄 칸 폭 (96dpi 기준)
+CELL_W = 84            # 작업표시줄 칸 폭 (96dpi 기준)
 HOVER_MS = 700         # 상세 패널이 뜨기까지 마우스를 올려둬야 하는 시간
 TRAY_GAP = 6           # 알림 영역(트레이)과의 간격
 SYS_MS = 2000          # CPU·RAM·GPU 갱신 주기
 HIST = 24              # 작업표시줄 미니 그래프에 쓰는 샘플 수
+BADGE_W = 40           # 뱃지 모드 폭 (96dpi 기준)
+FS_MS = 1000           # 전체화면 감시 주기
+PING_MS = 30 * 1000    # 자동 리셋 검사 주기
 
 AI_ITEMS = [n for n, _ in collector.SOURCES]
 SYS_ITEMS = ["CPU", "RAM", "GPU"]
@@ -48,6 +61,12 @@ def usage_color(pct):
     if pct is None:
         return C["muted"]
     return C["good"] if pct < 60 else C["warn"] if pct < 85 else C["bad"]
+
+
+def temp_color(t):
+    if t is None:
+        return C["muted"]
+    return C["good"] if t < 70 else C["warn"] if t < 85 else C["bad"]
 
 
 def level_color(pct):
@@ -117,9 +136,9 @@ def antigravity_groups(src):
         if w["missing"] or w["remaining"] is None:
             continue
         if "Gemini" in w["label"]:
-            gem = gem or w
+            gem = w if gem is None or w["remaining"] < gem["remaining"] else gem
         elif "Claude" in w["label"] or "GPT" in w["label"]:
-            other = other or w
+            other = w if other is None or w["remaining"] < other["remaining"] else other
     return gem, other
 
 
@@ -193,6 +212,55 @@ def screen_pixel(x, y):
     return f"#{c & 0xFF:02x}{(c >> 8) & 0xFF:02x}{(c >> 16) & 0xFF:02x}"
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", ctypes.c_ulong)]
+
+
+user32.GetForegroundWindow.restype = ctypes.c_void_p
+user32.MonitorFromWindow.restype = ctypes.c_void_p
+user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                 "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "TopLevelWindowForOverflowXamlIsland"}
+
+
+def monitor_of(hwnd):
+    return user32.MonitorFromWindow(hwnd, 2)          # MONITOR_DEFAULTTONEAREST
+
+
+def fullscreen_on(monitor):
+    """monitor 에서 전체화면 앱(게임·영상·발표)이 앞에 있는지."""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return False
+    cls = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, cls, 128)
+    if cls.value in SHELL_CLASSES:
+        return False
+    pid = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value == os.getpid():
+        return False
+    if monitor_of(hwnd) != monitor:
+        return False
+    try:   # 2 = 전체화면 앱(QUNS_BUSY), 3 = D3D 전용 전체화면, 4 = 발표 모드
+        st = ctypes.c_int()
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(st)) == 0 and st.value in (3, 4):
+            return True
+    except Exception:
+        pass
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(mi)
+    if not user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(mi)):
+        return False
+    l, t, r, b = window_rect(hwnd)
+    m = mi.rcMonitor
+    return l <= m.left and t <= m.top and r >= m.right and b >= m.bottom
+
+
 # ---------------------------------------------------------------- app
 
 class App:
@@ -212,33 +280,54 @@ class App:
         self.loading = False
         self.last_refresh = None
         self.timer = None
+        self.tick_job = None
+        self.paused = False
+        self.minimized = False
+        self.closing = False
+        self.events = queue.Queue()
+        self.tray = None
         self.pinned = False
         self.hide_job = None
         self.show_job = None
         self.hwnd = None          # 바 창 핸들
+        self.badge = bool(self.cfg.get("badge", False))
+        self.fs_hidden = False    # 전체화면 앱 때문에 숨긴 상태
+        self._hovering = False    # 커서가 바 위에 있는지 (투명 배경이라 직접 확인)
+        self.cputemp = None
+        self.ping_job = None
+        self.pinger = pinger.Pinger(self.cfg)
         self.owner_tb = None   # 바를 소유한 작업표시줄 hwnd
         self._dragged = False
 
         self.root = tk.Tk()
         self.root.title("AI Token Info")
+        self.root.iconbitmap(os.path.join(ASSET_DIR, "app.ico"))
+        self.root.protocol("WM_DELETE_WINDOW", self.minimize)
         self.s = self.root.winfo_fpixels("1i") / 96
         self.f_title = tkfont.Font(family=FONT, size=10, weight="bold")
         self.f_body = tkfont.Font(family=FONT, size=9)
         self.f_small = tkfont.Font(family=FONT, size=8)
-        self.f_ring = tkfont.Font(family="Segoe UI", size=7, weight="bold")
-        self.f_ring_small = tkfont.Font(family="Segoe UI", size=6, weight="bold")  # 이중 원 안쪽용
-        self.f_bar_name = tkfont.Font(family="Segoe UI", size=7)
-        self.f_bar_time = tkfont.Font(family="Segoe UI", size=8, weight="bold")
+        self.f_ring = tkfont.Font(family="Segoe UI", size=8, weight="bold")
+        self.f_ring_small = tkfont.Font(family="Segoe UI", size=7, weight="bold")  # 이중 원 안쪽용
+        self.f_bar_name = tkfont.Font(family="Segoe UI", size=8)
+        self.f_bar_time = tkfont.Font(family="Segoe UI Semibold", size=9)
 
         self._build_bar()
         self._build_panel()
         self._build_menu()
+        self.tray = TrayIcon(self.hwnd, os.path.join(ASSET_DIR, "app.ico"),
+                             os.path.join(ASSET_DIR, "app-paused.ico"), self.events)
+        self.root.after(100, self._poll_events)
 
         self.draw_bar()
         self.refresh()
         self._sys_tick()
-        self.root.after(TICK_MS, self._tick)
+        self.tick_job = self.root.after(TICK_MS, self._tick)
         self.root.after(3000, self._watch_taskbar)
+        self.root.after(1500, self._watch_fullscreen)
+        self.root.after(500, self._poll_hover)
+        # 첫 조회 결과(실제 리셋 시각)가 들어온 뒤에 자동 리셋을 판단한다
+        self.ping_job = self.root.after(45 * 1000, self._ping_tick)
 
     # ------------------------------------------------------------ config
     def _load_cfg(self):
@@ -262,17 +351,19 @@ class App:
         self.root.update_idletasks()
         self.hwnd = int(self.root.wm_frame(), 16)
         self._place_bar()
-        self.cv.bind("<Enter>", lambda e: self._hover_in())
-        self.cv.bind("<Leave>", lambda e: self._hover_out())
+        # 배경이 투명하면 빈 곳은 마우스가 작업표시줄로 통과하므로 Enter/Leave 대신 커서 위치를 직접 본다
         self.cv.bind("<ButtonPress-1>", self._press)
         self.cv.bind("<B1-Motion>", self._drag)
         self.cv.bind("<ButtonRelease-1>", self._release)
         self.cv.bind("<Button-3>", lambda e: self.menu.tk_popup(*cursor_pos()))
+        self.cv.bind("<Double-Button-1>", lambda e: self.toggle_badge())
 
     def items(self):
         return [n for n in AI_ITEMS + SYS_ITEMS if self.show[n]]
 
     def _bar_width(self):
+        if self.badge:
+            return int(BADGE_W * self.s)
         return int(CELL_W * max(1, len(self.items())) * self.s)
 
     def _attach(self, tb):
@@ -322,7 +413,7 @@ class App:
     def _watch_taskbar(self):
         """작업표시줄 재시작·트레이 폭 변화가 있을 때만 위치를 다시 잡는다."""
         info = taskbar_info()
-        if info and not self._dragged:
+        if info and not self._dragged and not self.minimized and not self.fs_hidden:
             tb, (_, tt, _, _), _ = info
             if tb != self.owner_tb or self._target_x(info) != self.bar_x or tt != self.bar_y:
                 self._place_bar()
@@ -339,18 +430,30 @@ class App:
         self.bar_bg = max(set(samples), key=samples.count) if samples else "#202020"
         self.cv.config(bg=self.bar_bg)
         self.root.config(bg=self.bar_bg)
+        # 배경 투명: 작업표시줄 색 픽셀을 투명하게 → 아크릴·투명 작업표시줄에서도 상자가 안 보인다.
+        # 글자 가장자리는 이 색과 섞여 그려지므로 작업표시줄과 자연스럽게 이어진다.
+        self._apply_transparency()
+
+    def _apply_transparency(self):
+        """마우스가 올라와 있는 동안에는 투명을 잠시 풀어 빈 곳에서도 클릭·드래그·우클릭이 바에 닿게 한다."""
+        on = self.cfg.get("transparent", True) and not self._hovering
+        self.root.attributes("-transparentcolor", self.bar_bg if on else "")
         r, g, b = (int(self.bar_bg[i:i + 2], 16) for i in (1, 3, 5))
         self.bar_light = (r * 299 + g * 587 + b * 114) / 1000 > 140   # 밝은 작업표시줄 테마
 
     def draw_bar(self, only_sys=False):
         """only_sys=True 면 2초마다 바뀌는 시스템 칸만 다시 그린다 (AI 칸은 그대로)."""
         cv, s = self.cv, self.s
-        cv.delete("sys" if only_sys else "all")
         h = self.bar_h
         fg = "#1a1a1a" if self.bar_light else "#f2f2f2"
-        sub = "#555555" if self.bar_light else "#a8a8a8"
+        sub = "#444444" if self.bar_light else "#c4c4c4"
         track = "#d0d0d0" if self.bar_light else "#4a4a4a"
-        d = min(h - 16 * s, 24 * s)                 # 원 지름
+        if self.badge:
+            cv.delete("all")
+            self._draw_badge(fg, sub, track)
+            return
+        cv.delete("sys" if only_sys else "all")
+        d = min(h - 14 * s, 28 * s)                 # 원 지름
         width = max(2.5, 2.6 * s)
         cy = h / 2
 
@@ -392,12 +495,45 @@ class App:
                 cv.create_oval(x0 + d - r, cy - d / 2 - r * .4, x0 + d + r, cy - d / 2 + r * 1.6,
                                fill=C["warn"], outline=self.bar_bg)
             tx = x0 + d + 4 * s
-            cv.create_text(tx, cy - 6 * s, text=SHORT.get(name, name or "–"), anchor="w", fill=sub,
+            cv.create_text(tx, cy - 8 * s, text=SHORT.get(name, name or "–"), anchor="w", fill=sub,
                            font=self.f_bar_name)
-            cv.create_text(tx, cy + 6 * s, text=fmt_tiny(w["resets_at"]) if w else "–",
+            cv.create_text(tx, cy + 8 * s, text=fmt_tiny(w["resets_at"]) if w else "–",
                            anchor="w", fill=sub if stale else fg, font=self.f_bar_time)
         if not only_sys and self.loading and any(self.show[n] for n in AI_ITEMS):
             cv.create_oval(self.bar_w - 5 * s, 3 * s, self.bar_w - 2 * s, 6 * s, fill=C["warn"], outline="")
+        if self.paused:
+            for x in (self.bar_w - 10 * s, self.bar_w - 6 * s):
+                cv.create_rectangle(x, 3 * s, x + 2 * s, 10 * s, fill=C["warn"], outline="")
+
+    def _draw_badge(self, fg, sub, track):
+        """뱃지: 보이는 AI 도구마다 동심원 하나(가장 적게 남은 창 기준), 가운데는 그중 최솟값."""
+        cv, s = self.cv, self.s
+        cx, cy = self.bar_w / 2, self.bar_h / 2
+        names = [n for n in AI_ITEMS if self.show[n]]
+        vals = []
+        for n in names:
+            src = self.data.get(n)
+            ws = [w for w in (src or {}).get("windows", []) if not w["missing"] and w["remaining"] is not None]
+            vals.append((min((w["remaining"] for w in ws), default=None), is_stale(src)))
+        if not names:                                  # AI 항목이 모두 꺼졌으면 CPU
+            vals = [((self.sys.get("CPU") or {}).get("pct"), False)]
+        d = min(self.bar_h - 12 * s, 28 * s)
+        wd = max(2, 2.2 * s)
+        for i, (v, stale) in enumerate(vals):
+            dia = d - i * (2 * wd + 1.5 * s)
+            if dia < 8 * s:
+                break
+            box = (cx - dia / 2, cy - dia / 2, cx + dia / 2, cy + dia / 2)
+            cv.create_oval(*box, outline=track, width=wd)
+            if v and v >= 0.5:
+                color = track if stale else (level_color(v) if names else usage_color(v))
+                cv.create_arc(*box, start=90, extent=-359.9 if v >= 99.95 else -360 * v / 100,
+                              style="arc", outline=color, width=wd)
+        known = [v for v, _ in vals if v is not None]
+        cv.create_text(cx, cy, text=f"{min(known):.0f}" if known else "–", fill=fg,
+                       font=self.f_ring_small if len(vals) > 2 else self.f_ring)
+        if self.paused:
+            cv.create_rectangle(self.bar_w - 6 * s, 3 * s, self.bar_w - 3 * s, 9 * s, fill=C["warn"], outline="")
 
     def _draw_sys_cell(self, name, x0, d, width, cy, ring, fg, sub):
         """시스템 칸: 사용률 원 + 이름 + (CPU·GPU 미니 그래프 / RAM 사용량)."""
@@ -407,13 +543,17 @@ class App:
         ring(x0 + d / 2, d, pct, width, usage_color, "sys")
         cv.create_text(x0 + d / 2, cy, text="–" if pct is None else f"{pct:.0f}", fill=fg, font=self.f_ring, tags="sys")
         tx = x0 + d + 4 * s
-        cv.create_text(tx, cy - 6 * s, text=name, anchor="w", fill=sub, font=self.f_bar_name, tags="sys")
+        cv.create_text(tx, cy - 8 * s, text=name, anchor="w", fill=sub, font=self.f_bar_name, tags="sys")
+        temp = v.get("temp") if v else None
+        if temp is not None:     # 이름 옆에 온도
+            cv.create_text(tx + self.f_bar_name.measure(name + " "), cy - 8 * s, text=f"{temp:.0f}°", anchor="w",
+                           fill=temp_color(temp), font=self.f_bar_name, tags="sys")
         if name == "RAM" and v:
-            cv.create_text(tx, cy + 6 * s, text=f"{v['used']:.1f}/{v['total']:.0f}G", anchor="w",
+            cv.create_text(tx, cy + 8 * s, text=f"{v['used']:.1f}G", anchor="w",
                            fill=fg, font=self.f_bar_time, tags="sys")
         elif name in self.hist and len(self.hist[name]) > 1:
             gw, gh = (CELL_W - 3) * s - (tx - x0) - 4 * s, 9 * s     # 그래프 영역
-            gy = cy + 6 * s + gh / 2
+            gy = cy + 8 * s + gh / 2
             pts = list(self.hist[name])
             step = gw / (HIST - 1)
             xs = tx + gw - step * (len(pts) - 1)
@@ -472,6 +612,22 @@ class App:
         self.pcv.bind("<Button-1>", lambda e: self._toggle_pin())
         self.pcv.bind("<Button-3>", lambda e: self.menu.tk_popup(*cursor_pos()))
 
+    def _poll_hover(self):
+        if self.closing:
+            return
+        inside = False
+        if not self.minimized and not self.fs_hidden:
+            x, y = cursor_pos()
+            inside = (self.bar_x <= x < self.bar_x + self.bar_w and self.bar_y <= y < self.bar_y + self.bar_h)
+        if inside != self._hovering:
+            self._hovering = inside
+            self._apply_transparency()
+            if inside:
+                self._hover_in()
+            else:
+                self._hover_out()
+        self.root.after(100, self._poll_hover)
+
     def _hover_in(self):
         self._cancel_hide()
         if not self.panel.winfo_viewable() and not self.show_job:
@@ -488,6 +644,8 @@ class App:
 
     def _show_panel(self):
         self.show_job = None
+        if self.minimized:
+            return
         self._cancel_hide()
         self.draw_panel()
         self.panel.deiconify()
@@ -526,7 +684,7 @@ class App:
         pad, y = 14, 12
         title = "AI 사용량 한도" if any(self.show[n] for n in AI_ITEMS) else "시스템 사용량"
         cv.create_text(pad, y + 8, text=title, anchor="w", fill=C["text"], font=self.f_title)
-        status = "갱신 중…" if self.loading else ("고정됨 · 클릭하여 닫기" if self.pinned else "클릭하여 고정")
+        status = "일시정지됨" if self.paused else ("갱신 중…" if self.loading else ("고정됨 · 클릭하여 닫기" if self.pinned else "클릭하여 고정"))
         if not self.loading and self.last_refresh:
             status = time.strftime("%H:%M 갱신 · ", time.localtime(self.last_refresh)) + status
         cv.create_text(PANEL_W - pad, y + 8, text=status, anchor="e", fill=C["muted"], font=self.f_small)
@@ -550,7 +708,8 @@ class App:
         if note:   # 해결 방법이 잘리지 않도록 두 줄까지 줄바꿈
             note = self._ellipsize(note, note_w * 2 - 20, self.f_small)
             note_lines = 1 if self.f_small.measure(note) <= note_w * self.s else 2
-        h = 34 + max(len(rows), 1) * 40 + note_lines * 15 + (2 if note else 0)
+        ping = self._ping_text(name)
+        h = 34 + max(len(rows), 1) * 40 + note_lines * 15 + (2 if note else 0) + (16 if ping else 0)
         cv.create_rectangle(pad, top, PANEL_W - pad, top + h, fill=C["card"], outline="")
         cv.create_rectangle(pad, top, pad + 3, top + h, fill=C["warn"] if stale else BRAND.get(name, C["sub"]),
                             outline="")
@@ -583,6 +742,10 @@ class App:
                 cv.create_rectangle(bar_x0, y + 20, max(fx, bar_x0 + 2), y + 26, fill=col, outline="")
             cv.create_text(right, y + 23, text=f"{pct:.0f}% 남음", anchor="e", fill=col, font=self.f_small)
             y += 40
+        if ping:
+            cv.create_text(inner, y - 4, text=self._ellipsize(ping, note_w, self.f_small), anchor="nw",
+                           fill=C["good"] if "성공" in ping else C["sub"], font=self.f_small)
+            y += 16
         if note:
             cv.create_text(inner, y - 4, text=note, anchor="nw", width=note_w * self.s,
                            fill=C["warn"] if stale else C["muted"], font=self.f_small)
@@ -603,6 +766,7 @@ class App:
         for name in names:
             v = self.sys.get(name) or {}
             pct = v.get("pct")
+            temp = v.get("temp")
             if name == "RAM" and v:
                 detail = f"{v['used']:.1f} / {v['total']:.1f} GB"
             elif name == "GPU" and v:
@@ -610,8 +774,13 @@ class App:
                           else "내장 GPU (공유 메모리)")
             elif name == "GPU" and self.gpu and not self.gpu.ok:
                 detail = "성능 카운터를 읽을 수 없음"
+            elif name == "CPU" and temp is None:
+                detail = "온도: HWiNFO 공유 메모리를 켜면 표시"
             else:
                 detail = ""
+            if temp is not None:
+                src_name = self.cputemp.name if name == "CPU" and self.cputemp else None
+                detail = f"{temp:.0f}°C" + (f" ({src_name})" if src_name else "") + (f" · {detail}" if detail else "")
             col = usage_color(pct)
             cv.create_text(inner, y + 8, text=name, anchor="w", fill=C["sub"], font=self.f_body)
             cv.create_text(right, y + 8, text=detail, anchor="e", fill=C["sub"], font=self.f_small)
@@ -636,8 +805,12 @@ class App:
     # ------------------------------------------------------------ menu
     def _build_menu(self):
         m = self.menu = tk.Menu(self.root, tearoff=0)
+        self.pause_var = tk.BooleanVar(value=False)
+        m.add_checkbutton(label="일시정지", variable=self.pause_var, command=self.toggle_pause)
+        m.add_command(label="최소화 (알림 영역으로)", command=self.minimize)
+        m.add_command(label="위젯 다시 표시", command=self.restore)
+        m.add_separator()
         m.add_command(label="지금 새로고침", command=self.refresh)
-        m.add_command(label="Antigravity 실행해서 조회", command=lambda: self.refresh(force_antigravity=True))
         sub = tk.Menu(m, tearoff=0)
         self.show_vars = {}
         for i, name in enumerate(AI_ITEMS + SYS_ITEMS):
@@ -646,10 +819,193 @@ class App:
             var = self.show_vars[name] = tk.BooleanVar(value=self.show[name])
             sub.add_checkbutton(label=name, variable=var, command=lambda n=name: self._toggle_item(n))
         m.add_cascade(label="표시 항목", menu=sub)
+        self.badge_var = tk.BooleanVar(value=self.badge)
+        m.add_checkbutton(label="뱃지로 축소 (더블클릭)", variable=self.badge_var, command=self.toggle_badge)
+        view = tk.Menu(m, tearoff=0)
+        self.transparent_var = tk.BooleanVar(value=self.cfg.get("transparent", True))
+        view.add_checkbutton(label="배경 투명", variable=self.transparent_var, command=self._toggle_transparent)
+        self.fs_var = tk.BooleanVar(value=self.cfg.get("hide_fullscreen", True))
+        view.add_checkbutton(label="전체화면 앱 실행 중 숨기기", variable=self.fs_var, command=self._toggle_fs)
+        m.add_cascade(label="보기", menu=view)
+        ping = tk.Menu(m, tearoff=0)
+        self.ping_vars = {}
+        for name in pinger.TARGETS:
+            var = self.ping_vars[name] = tk.BooleanVar(value=self.pinger.enabled(name))
+            ping.add_checkbutton(label=f"{name} 자동 리셋", variable=var, command=lambda n=name: self._toggle_ping(n))
+        ping.add_separator()
+        for name in pinger.TARGETS:
+            ping.add_command(label=f"{name} 에 지금 \".\" 보내기", command=lambda n=name: self._ping(n))
+        ping.add_command(label="전송 기록 열기", command=lambda: os.startfile(pinger.LOG_FILE)
+                         if os.path.exists(pinger.LOG_FILE) else None)
+        m.add_cascade(label="5시간 자동 리셋", menu=ping)
         m.add_command(label="상세 패널 고정/해제", command=self._toggle_pin)
         m.add_command(label="위치 초기화", command=self._reset_pos)
         m.add_separator()
-        m.add_command(label="종료", command=self.root.destroy)
+        m.add_command(label="종료", command=self.close)
+
+    def toggle_badge(self):
+        self.badge = not self.badge
+        self.badge_var.set(self.badge)
+        self.cfg["badge"] = self.badge
+        self._save_cfg()
+        self.bar_w = self._bar_width()
+        self._place_bar()
+        self._redraw()
+
+    def _toggle_transparent(self):
+        self.cfg["transparent"] = self.transparent_var.get()
+        self._save_cfg()
+        self._match_taskbar_color()
+        self.draw_bar()
+
+    def _toggle_fs(self):
+        self.cfg["hide_fullscreen"] = self.fs_var.get()
+        self._save_cfg()
+
+    def _watch_fullscreen(self):
+        if self.closing:
+            return
+        hide = (self.cfg.get("hide_fullscreen", True) and not self.minimized
+                and fullscreen_on(monitor_of(self.hwnd)))
+        if hide != self.fs_hidden:
+            self.fs_hidden = hide
+            if hide:
+                self._cancel_show()
+                self.pinned = False
+                self.panel.withdraw()
+                self.root.withdraw()
+            elif not self.minimized:
+                self.restore()
+        self.root.after(FS_MS, self._watch_fullscreen)
+
+    # ------------------------------------------------------------ 5시간 자동 리셋
+    def _toggle_ping(self, name):
+        self.pinger.set_enabled(name, self.ping_vars[name].get())
+        self._save_cfg()
+        self._redraw()
+        if self.ping_vars[name].get():
+            self.root.after(2000, self._ping_tick)
+
+    def _ping_text(self, name):
+        if name not in pinger.TARGETS or not self.pinger.enabled(name):
+            return None
+        if name in self.pinger.running:
+            return "자동 리셋 · \".\" 보내는 중…"
+        due = self.pinger.due(name, self.data.get(name))
+        if due is None:
+            return None
+        if due <= time.time() + 30:
+            when = "곧"
+        else:
+            same = time.localtime(due).tm_yday == time.localtime().tm_yday
+            when = time.strftime("%H:%M" if same else "%m/%d %H:%M", time.localtime(due))
+        last = self.pinger.state[name].get("result")
+        return f"자동 리셋 · 다음 전송 {when}" + (f" · 최근 {last}" if last else "")
+
+    def _ping_tick(self):
+        if self.ping_job:
+            self.root.after_cancel(self.ping_job)
+        self.ping_job = None
+        if self.closing:
+            return
+        if not self.paused:
+            now = time.time()
+            for name in pinger.TARGETS:
+                due = self.pinger.due(name, self.data.get(name), now)
+                if due is not None and due <= now:
+                    self._ping(name)
+        self.ping_job = self.root.after(PING_MS, self._ping_tick)
+
+    def _ping(self, name):
+        if name in self.pinger.running:
+            return
+        self.pinger.running.add(name)
+        self._redraw()
+
+        def work():
+            ok, brief, login = pinger.send(name)
+            if not self.closing:
+                self.events.put(("ping", (name, ok, brief, login)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_ping(self, value):
+        name, ok, brief, login = value
+        self.pinger.running.discard(name)
+        self.pinger.mark(name, ok, brief, login)
+        self._save_cfg()
+        self.root.after(20 * 1000, self.refresh)     # 새로 시작된 5시간 창의 리셋 시각을 받아온다
+        self._redraw()
+
+    def toggle_pause(self):
+        self.paused = not self.paused
+        self.pause_var.set(self.paused)
+        if self.tray:
+            self.tray.update(self.paused)
+        if self.paused:
+            for name in ("timer", "sys_job", "tick_job"):
+                job = getattr(self, name)
+                if job:
+                    self.root.after_cancel(job)
+                    setattr(self, name, None)
+        else:
+            self.cpu = None  # restart the CPU baseline after a pause
+            self.refresh()
+            self._sys_tick()
+            self._tick()
+        self._redraw()
+
+    def minimize(self):
+        if not self.tray or not self.tray.update(self.paused):
+            from tkinter import messagebox
+            messagebox.showwarning("AI quota-ring", "알림 영역 아이콘을 만들 수 없어 위젯을 계속 표시합니다.")
+            return
+        self._cancel_show()
+        self._cancel_hide()
+        self.pinned = False
+        self.minimized = True
+        self.panel.withdraw()
+        self.root.withdraw()
+
+    def restore(self):
+        self.minimized = False
+        self.root.deiconify()
+        self.root.update_idletasks()
+        self._place_bar()
+        self._redraw()
+
+    def _poll_events(self):
+        if self.closing:
+            return
+        while True:
+            try:
+                action, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if action == "data":
+                self._on_data(value)
+            elif action == "ping":
+                self._on_ping(value)
+            elif action == "restore":
+                self.restore()
+            elif action == "menu":
+                self.tray.popup(self.paused, self.minimized)
+            elif action == "pause":
+                self.toggle_pause()
+            elif action == "refresh":
+                self.refresh()
+            elif action == "minimize":
+                self.minimize()
+            elif action == "close":
+                self.close()
+                return
+        self.root.after(100, self._poll_events)
+
+    def close(self):
+        self.closing = True
+        if self.tray:
+            self.tray.close()
+        self.root.destroy()
 
     def _toggle_item(self, name):
         on = self.show_vars[name].get()
@@ -674,7 +1030,9 @@ class App:
         self.draw_bar()
 
     # ------------------------------------------------------------ data
-    def refresh(self, force_antigravity=False):
+    def refresh(self):
+        if self.paused or self.closing:
+            return
         enabled = [n for n in AI_ITEMS if self.show[n]]
         if self.loading or not enabled:            # 꺼진 AI 항목은 조회하지 않는다
             if not enabled and self.timer:
@@ -686,11 +1044,12 @@ class App:
 
         def work():
             try:
-                res = collector.collect_all(only=enabled, force_antigravity=force_antigravity)
+                res = collector.collect_all(only=enabled)
                 data = {n: r for n, r in zip(AI_ITEMS, res)}
             except Exception:
                 data = self.data
-            self.root.after(0, self._on_data, data)
+            if not self.closing:
+                self.events.put(("data", data))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -700,9 +1059,13 @@ class App:
         self._redraw()
         if self.timer:
             self.root.after_cancel(self.timer)
-        self.timer = self.root.after(REFRESH_SEC * 1000, self.refresh)
+        self.timer = None
+        if not self.paused and not self.closing:
+            self.timer = self.root.after(REFRESH_SEC * 1000, self.refresh)
 
     def _redraw(self):
+        if self.minimized:
+            return
         self.draw_bar()
         if self.panel.winfo_viewable():
             self.draw_panel()
@@ -713,12 +1076,13 @@ class App:
         if self.sys_job:
             self.root.after_cancel(self.sys_job)
             self.sys_job = None
-        if not any(self.show[n] for n in SYS_ITEMS):
+        if self.paused or self.closing or not any(self.show[n] for n in SYS_ITEMS):
             return
         if self.show["CPU"]:
             self.cpu = self.cpu or sysmon.CPU()
             pct = self.cpu.read()
-            self.sys["CPU"] = {"pct": pct}
+            self.cputemp = self.cputemp or sysmon.CpuTemp()
+            self.sys["CPU"] = {"pct": pct, "temp": self.cputemp.read()}
             self.hist["CPU"].append(pct)
         if self.show["RAM"]:
             pct, used, total = sysmon.ram()
@@ -727,16 +1091,20 @@ class App:
             self.gpu = self.gpu or sysmon.GPU()
             pct, used, total = self.gpu.read()
             if pct is not None:
-                self.sys["GPU"] = {"pct": pct, "used": used, "total": total}
+                self.sys["GPU"] = {"pct": pct, "used": used, "total": total, "temp": sysmon.gpu_temp()}
                 self.hist["GPU"].append(pct)
-        self.draw_bar(only_sys=True)
+        if not self.minimized and not self.fs_hidden:
+            self.draw_bar(only_sys=True)
         if self.panel.winfo_viewable():
             self.draw_panel()
         self.sys_job = self.root.after(SYS_MS, self._sys_tick)
 
     def _tick(self):
+        self.tick_job = None
+        if self.paused or self.closing:
+            return
         self._redraw()
-        self.root.after(TICK_MS, self._tick)
+        self.tick_job = self.root.after(TICK_MS, self._tick)
 
     def run(self):
         self.root.mainloop()
